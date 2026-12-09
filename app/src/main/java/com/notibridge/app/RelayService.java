@@ -130,7 +130,12 @@ public class RelayService extends Service {
 
     /** 断线期间缓存的消息，重连后补发，避免"一来消息就丢"。 */
     private final ArrayDeque<String> pending = new ArrayDeque<String>();
-    private static final int PENDING_MAX = 10;
+    private static final int PENDING_MAX = 50;
+
+    /** 发送端：最近一次收到对方数据（pong）的时间，用来判断链路是否真的活着。 */
+    private volatile long lastPeerSeen = 0;
+    /** 接收端：连上以后拿到的写通道，用于回 pong。 */
+    private volatile BufferedWriter receiveWriter;
 
     private ServerSocket serverSocket;
     private volatile Socket clientSocket;
@@ -354,7 +359,9 @@ public class RelayService extends Service {
                 welcome.put("t", "ok");
                 welcome.put("dev", Build.MODEL == null ? "发送端" : Build.MODEL);
                 writeNow(welcome.toString());
+                lastPeerSeen = System.currentTimeMillis();
                 flushPending();
+                startClientReader(socket);
             } catch (Exception e) {
                 logConn("连接建立失败：" + e.getMessage());
                 closeClient("连接建立失败");
@@ -429,6 +436,45 @@ public class RelayService extends Service {
         }
     }
 
+    /**
+     * 发送端读对方发来的数据（目前只有 pong）。
+     * 没有它，发送端只能"写"，而写成功不代表对方收到。
+     */
+    private void startClientReader(final Socket socket) {
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                BufferedReader reader = null;
+                try {
+                    reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
+                    String line;
+                    while (!stopFlag && (line = reader.readLine()) != null) {
+                        if (line.indexOf("pong") >= 0) {
+                            lastPeerSeen = System.currentTimeMillis();
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (reader != null) {
+                        try {
+                            reader.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                closeClientIfCurrent(socket, "对方关闭");
+            }
+        }, "nb-client-read");
+        thread.start();
+    }
+
+    /** 只关"当前"这条连接，避免旧连接的读线程把新连接误杀。 */
+    private synchronized void closeClientIfCurrent(Socket socket, String reason) {
+        if (clientSocket != null && clientSocket == socket) {
+            closeClient(reason);
+        }
+    }
+
     private void startDiscoveryResponder() {
         discoveryThread = new Thread(new Runnable() {
             @Override
@@ -464,9 +510,20 @@ public class RelayService extends Service {
             @Override
             public void run() {
                 while (!stopFlag) {
-                    sleep(15000);
+                    sleep(5000);
                     if (stopFlag) {
                         break;
+                    }
+                    if (clientWriter == null) {
+                        continue;
+                    }
+                    // 只有"对方真的回过话"才算活着。TCP 写入成功可能只是进了缓冲区，
+                    // 之前的 bug 就是靠写入结果判断，结果连接早死了还以为正常。
+                    long silence = System.currentTimeMillis() - lastPeerSeen;
+                    if (silence > 20000L) {
+                        logConn("心跳超时 " + (silence / 1000) + " 秒，主动重连");
+                        closeClient("心跳超时");
+                        continue;
                     }
                     writeNow("{\"t\":\"ping\"}");
                 }
@@ -515,10 +572,10 @@ public class RelayService extends Service {
                 socket.setSoTimeout(45000);
                 receiveSocket = socket;
                 try {
-                    BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"));
-                    writer.write("{\"t\":\"hello\",\"v\":1}");
-                    writer.write("\n");
-                    writer.flush();
+                    receiveWriter = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"));
+                    receiveWriter.write("{\"t\":\"hello\",\"v\":1}");
+                    receiveWriter.write("\n");
+                    receiveWriter.flush();
                 } catch (Exception ignored) {
                 }
                 statusLine = "已连接主力机 " + targetIp;
@@ -539,6 +596,7 @@ public class RelayService extends Service {
                 }
             } finally {
                 receiveSocket = null;
+                receiveWriter = null;
                 if (reader != null) {
                     try {
                         reader.close();
@@ -567,12 +625,12 @@ public class RelayService extends Service {
                 failures++;
                 statusLine = "连接中断，正在重试（" + failures + "）";
                 detailLine = "目标 " + targetIp;
-                // 连续失败说明地址可能变了：每两次尝试重新发现一次
-                if (failures % 2 == 0) {
+                // 连续失败说明地址可能变了：每 5 次尝试重新发现一次
+                if (failures % 5 == 0) {
                     tryDiscover();
                 }
             }
-            sleep(3000);
+            sleep(1000);
         }
     }
 
@@ -595,6 +653,20 @@ public class RelayService extends Service {
     }
 
 
+    /** 接收端回话给发送端（pong），让发送端知道这条链路真的活着。 */
+    private void writeToSender(String line) {
+        BufferedWriter writer = receiveWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            writer.write(line);
+            writer.write("\n");
+            writer.flush();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void handleLine(String line) {
         if (line == null || line.length() == 0) {
             return;
@@ -606,6 +678,8 @@ public class RelayService extends Service {
                 postNotification(object);
                 logMsg("收到：" + object.optString("app", "?")
                         + (object.optString("title", "").length() == 0 ? "" : " · " + object.optString("title", "")));
+            } else if ("ping".equals(type)) {
+                writeToSender("{\"t\":\"pong\"}");
             } else if ("ok".equals(type)) {
                 String device = object.optString("dev", "");
                 if (device.length() > 0) {

@@ -1,0 +1,65 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      # 运行器镜像不一定把 sdkmanager 放进 PATH（实测 exit 127）。
+      # 所以先看 SDK 34 是否已预装；缺了才用绝对路径去找 sdkmanager。
+      - name: Check Android SDK 34
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" 2>/dev/null || true
+          ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ]; then
+            SDKM=$(find "$ANDROID_HOME" -maxdepth 5 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+            echo "sdkmanager=$SDKM"
+            if [ -n "$SDKM" ]; then
+              "$SDKM" --install "platforms;android-34" "build-tools;34.0.0"
+            else
+              echo "::warning::sdkmanager 未找到，依赖镜像预装的 SDK"
+            fi
+          else
+            echo "SDK 34 已预装，跳过安装"
+          fi
+
+      # 工程可能被套在一层子目录里（比如 NotiBridge-source/），这里自动定位
+      - name: Locate project root
+        id: root
+        run: |
+          if [ -f settings.gradle ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            D=$(find . -maxdepth 3 -name settings.gradle -printf '%h\n' | head -n 1)
+            echo "dir=${D:-.}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: notibridge-apk
+          path: ${{ steps.root.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
